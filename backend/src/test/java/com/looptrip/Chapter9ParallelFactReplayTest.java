@@ -324,7 +324,7 @@ class Chapter9ParallelFactReplayTest {
             return PlanGenerationResult.success(TestTripPlans.complete(3), "replay", 1);
         }, data, sink);
 
-        PlanResponse response = engine.plan(hangzhou());
+        PlanResponse response = AwaitUserFlows.planThenAccept(engine, hangzhou());
 
         assertThat(response.terminalState()).isEqualTo(PlanningTerminalState.SUCCESS);
         assertThat(generateCalls).hasValue(1);
@@ -344,7 +344,7 @@ class Chapter9ParallelFactReplayTest {
         TravelPlanningEngine engine = travelEngine(
                 input -> PlanGenerationResult.success(TestTripPlans.complete(3), "replay", 1), data, sink);
 
-        PlanResponse response = engine.plan(hangzhou());
+        PlanResponse response = AwaitUserFlows.planThenAccept(engine, hangzhou());
 
         // 景点是增强信息：查不到就带"缺货说明"降级，流程照常走完并交付。
         assertThat(response.terminalState()).isEqualTo(PlanningTerminalState.SUCCESS);
@@ -382,7 +382,7 @@ class Chapter9ParallelFactReplayTest {
             return PlanGenerationResult.success(TestTripPlans.complete(3), "replay", 1);
         }, data, sink);
 
-        PlanResponse response = engine.plan(hangzhou());
+        PlanResponse response = AwaitUserFlows.planThenAccept(engine, hangzhou());
 
         // 返工走 validate → generate 单边，不重新进入并行事实组：两轮生成，四路事实只查一次。
         assertThat(response.terminalState()).isEqualTo(PlanningTerminalState.SUCCESS);

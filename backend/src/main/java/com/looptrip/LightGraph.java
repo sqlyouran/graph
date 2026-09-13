@@ -18,7 +18,7 @@ import java.util.concurrent.TimeoutException;
  */
 public final class LightGraph<S extends GraphStateContract<S>> {
 
-    public record RunResult<S>(S state, String terminalLabel, int steps, boolean stoppedByGuard) {
+    public record RunResult<S>(S state, String terminalLabel, int steps, boolean stoppedByGuard, boolean interrupted) {
     }
 
     /** 并行组回执：合并后的状态、按时交卷的来源、迟到或缺席的来源、护栏喊停标签。 */
@@ -44,21 +44,37 @@ public final class LightGraph<S extends GraphStateContract<S>> {
     }
 
     public RunResult<S> run(GraphDefinition<S> definition, S initial, List<PreNodeGuard<S>> guards) {
-        S state = initial;
-        String current = definition.start();
+        return execute(definition, initial, definition.start(), guards);
+    }
+
+    /**
+     * 从断点恢复：state 已写回用户决定，重新进入断点节点本身。等待节点看到新决定就正常返回、
+     * 交给条件边选路；没有新决定才再次中断。恢复算一段新执行，maxSteps 预算重新计。
+     */
+    public RunResult<S> resume(GraphDefinition<S> definition, S state, String fromNode, List<PreNodeGuard<S>> guards) {
+        return execute(definition, state, fromNode, guards);
+    }
+
+    private RunResult<S> execute(GraphDefinition<S> definition, S state, String startNode,
+            List<PreNodeGuard<S>> guards) {
+        String current = startNode;
         int steps = 0;
         while (!definition.isTerminal(current)) {
             if (definition.isNode(current)) {
                 for (PreNodeGuard<S> guard : guards) {
                     Optional<String> stop = guard.check(current, state);
                     if (stop.isPresent()) {
-                        return new RunResult<>(state, stop.get(), steps, true);
+                        return new RunResult<>(state, stop.get(), steps, true, false);
                     }
                 }
                 if (++steps > maxSteps) {
                     throw new IllegalStateException("图执行超过 maxSteps=" + maxSteps + "，停在节点 " + current);
                 }
                 NodeResult result = definition.node(current).action().apply(state);
+                if (result.interrupted()) {
+                    // 节点主动请求暂停：停在当前节点，state 即合并后的现场，交回调用方存快照。
+                    return new RunResult<>(state, current, steps, false, true);
+                }
                 state = state.apply(result.delta());
             }
             List<String> targets = definition.nextTargets(current, state);
@@ -70,7 +86,7 @@ public final class LightGraph<S extends GraphStateContract<S>> {
                 }
                 ParallelRun<S> parallel = runParallelGroup(definition, targets, state, guards, join.get().targetNode());
                 if (parallel.stoppedLabel() != null) {
-                    return new RunResult<>(parallel.state(), parallel.stoppedLabel(), steps, true);
+                    return new RunResult<>(parallel.state(), parallel.stoppedLabel(), steps, true, false);
                 }
                 state = parallel.state();
                 current = join.get().targetNode();
@@ -78,7 +94,7 @@ public final class LightGraph<S extends GraphStateContract<S>> {
                 current = targets.get(0);
             }
         }
-        return new RunResult<>(state, current, steps, false);
+        return new RunResult<>(state, current, steps, false, false);
     }
 
     /** 同时发起、等到边界、只合并截止线前完成的结果；等待期间不断检查护栏。 */

@@ -30,7 +30,10 @@ public class SsePlanningEventSink implements PlanningEventSink {
                 "constraintResults","version","bestVersion","hasBestPlan","requestDiff",
                 "action","slots","echo","decision",
                 "includedSections","droppedSections","estimatedTokens","usableBudget",
-                                "candidateId","field","sessionCount","condition","content","accepted","forgetReason","decision")) {
+                                "candidateId","field","sessionCount","condition","content","accepted","forgetReason","decision",
+                // 运行时图视图靠这些键把事件落到节点上：来源名、四路交卷状态、用户决定种类——
+                // 均已出现在事件 message 文案里，不是新泄漏面。
+                "source","ok","attempts","kind","flights","hotels","attractions","weather")) {
             if(details.containsKey(k)) safe.put(k, details.get(k));
         }
         if(type==PlanningEventType.REVIEW_COMPLETED && details.containsKey("problems")) {

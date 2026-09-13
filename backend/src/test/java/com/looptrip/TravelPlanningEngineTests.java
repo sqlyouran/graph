@@ -104,7 +104,7 @@ class TravelPlanningEngineTests {
             return PlanGenerationResult.success(TestTripPlans.complete(3), "scripted", 1);
         };
 
-        PlanResponse result = engine(generator, new InMemoryPlanningEventSink()).plan(request(2));
+        PlanResponse result = AwaitUserFlows.planThenAccept(engine(generator, new InMemoryPlanningEventSink()), request(2));
 
         assertThat(result.status()).isEqualTo(PlanStatus.COMPLETED);
         assertThat(inputs).hasSize(2);
@@ -155,7 +155,7 @@ class TravelPlanningEngineTests {
             }
         };
 
-        PlanResponse result = engine(generator, failingSink).plan(new PlanRequest(
+        PlanResponse result = AwaitUserFlows.planThenAccept(engine(generator, failingSink), new PlanRequest(
                 "上海", "杭州", LocalDate.of(2026, 10, 1), 1, 3000, 700, "轻松", 1));
 
         assertThat(result.status()).isEqualTo(PlanStatus.COMPLETED);

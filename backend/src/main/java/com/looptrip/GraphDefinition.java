@@ -78,6 +78,15 @@ public final class GraphDefinition<S extends GraphStateContract<S>> {
                 .findFirst();
     }
 
+    /** 同源导出快照：执行、测试、页面展示共用这一份图声明，展示端不许另写第二份图。 */
+    public record Export(String start, List<String> nodes, List<String> terminals,
+            List<EdgeSpec> edges, List<JoinSpec> joins) {
+    }
+
+    public Export export() {
+        return new Export(start, List.copyOf(nodes.keySet()), terminals, edges, joins);
+    }
+
     public static <S extends GraphStateContract<S>> Builder<S> builder() {
         return new Builder<>();
     }

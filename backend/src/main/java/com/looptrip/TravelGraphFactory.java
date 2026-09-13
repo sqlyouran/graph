@@ -8,9 +8,10 @@ import java.util.function.Function;
 import org.springframework.stereotype.Component;
 
 /**
- * 7 节点 14 边 + 一张交卷名单：preflight 通过后四路事实同时出发，
+ * 8 节点 16 边 + 一张交卷名单：preflight 通过后四路事实同时出发，
  * 收齐"数据或失败说明"后 generate 只启动一次；返工边不在 join 组内，不重查事实。
  * 事实节点只读快照、只交回自己那一路的交代，失败矩阵的裁决留给 validate。
+ * 验收通过后不再直接 END，而是停在 awaitUser 等用户决定：满意去 END，小修改回 generate 复用事实。
  */
 @Component
 public class TravelGraphFactory {
@@ -36,6 +37,7 @@ public class TravelGraphFactory {
                 .node("weather", this::runWeatherNode)
                 .node("generate", generate)
                 .node("validate", validate)
+                .node("awaitUser", this::runAwaitUserNode)
                 .terminals("END", "GUARDED", "PREFLIGHT_FAILED")
                 .edge("START", "preflight", "always")
                 .edge("preflight", "flights", "feasible")
@@ -48,11 +50,25 @@ public class TravelGraphFactory {
                 .edge("attractions", "generate", "always")
                 .edge("weather", "generate", "always")
                 .edge("generate", "validate", "always")
-                .edge("validate", "END", "accepted")
+                .edge("validate", "awaitUser", "accepted")
                 .edge("validate", "generate", "needs_revision")
                 .edge("validate", "GUARDED", "cannot_deliver")
+                .edge("awaitUser", "END", "accept")
+                .edge("awaitUser", "generate", "revise")
                 .join("generate", "flights", "hotels", "attractions", "weather")
                 .build();
+    }
+
+    /**
+     * 等待点：状态里没有待处理的新决定时，发一个"在等人"事件后主动暂停（interrupt 不是异常）；
+     * 恢复时新决定已写回 GraphState，这里正常返回，交条件边选 END（满意）或 generate（小修改）。
+     */
+    private NodeResult runAwaitUserNode(GraphState state) {
+        if (state.userIntent() != null) {
+            return NodeResult.of(StateDelta.none());
+        }
+        emit(PlanningEventType.AWAITING_USER, "方案已就绪，等待用户决定", Map.of("round", state.round()));
+        return NodeResult.interrupt();
     }
 
     private NodeResult runFlightsNode(GraphState state) {

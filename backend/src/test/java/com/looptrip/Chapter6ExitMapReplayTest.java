@@ -39,8 +39,8 @@ class Chapter6ExitMapReplayTest {
     @Test @Tag("success")
     void successInOneRound() {
         Chapter6ScriptedPlanGenerator generator = generator(Chapter6ScriptedPlanGenerator.Scene.PASS);
-        PlanResponse response = engine(generator, limits(), () -> false)
-                .plan(request(4, 3000, 700, List.of("灵隐寺")));
+        PlanResponse response = AwaitUserFlows.planThenAccept(
+                engine(generator, limits(), () -> false), request(4, 3000, 700, List.of("灵隐寺")));
         assertExit(response, PlanningTerminalState.SUCCESS, 1, generator, 1, null);
         assertLedger(response, 1);
     }
@@ -48,8 +48,8 @@ class Chapter6ExitMapReplayTest {
     @Test @Tag("success")
     void successAfterThreeDifferentFingerprints() {
         Chapter6ScriptedPlanGenerator generator = generator(Chapter6ScriptedPlanGenerator.Scene.CONVERGE);
-        PlanResponse response = engine(generator, limits(), () -> false)
-                .plan(request(4, 3000, 700, List.of("灵隐寺")));
+        PlanResponse response = AwaitUserFlows.planThenAccept(
+                engine(generator, limits(), () -> false), request(4, 3000, 700, List.of("灵隐寺")));
         assertExit(response, PlanningTerminalState.SUCCESS, 3, generator, 3, null);
         assertThat(response.rounds()).extracting(PlanningRoundSnapshot::hardFailureFingerprint)
                 .containsExactly(
@@ -104,8 +104,8 @@ class Chapter6ExitMapReplayTest {
     @Test @Tag("retry")
     void two429ThenSuccessCountsAsOneBusinessRound() {
         Chapter6ScriptedPlanGenerator generator = generator(Chapter6ScriptedPlanGenerator.Scene.RETRY_SUCCESS);
-        PlanResponse response = engine(generator, limits(), () -> false)
-                .plan(request(3, 3000, 700, List.of("灵隐寺")));
+        PlanResponse response = AwaitUserFlows.planThenAccept(
+                engine(generator, limits(), () -> false), request(3, 3000, 700, List.of("灵隐寺")));
         assertExit(response, PlanningTerminalState.SUCCESS, 1, generator, 3, null);
         assertLedger(response, 1);
     }

@@ -27,7 +27,8 @@ class PlanningRevisionTests {
         PlanResponse previous = response("旧问题");
         store.complete(session, previous);
         TravelPlanningEngine engine = mock(TravelPlanningEngine.class);
-        when(engine.plan(any(PlanRequest.class), any(PlanningSeed.class))).thenReturn(response("新问题"));
+        when(engine.planWithSnapshot(any(PlanRequest.class), any(PlanningSeed.class)))
+                .thenReturn(new TravelPlanningEngine.GraphRunOutcome(response("新问题"), null));
         PlanController controller = new PlanController(engine, store, new SsePlanningEventSink(store),
                 new PlanningSessionContext(), new RevisionPolicy(), Runnable::run);
 
@@ -35,7 +36,7 @@ class PlanningRevisionTests {
                 List.of("西湖", "灵隐寺"), null, null, null));
 
         ArgumentCaptor<PlanningSeed> seed = ArgumentCaptor.forClass(PlanningSeed.class);
-        verify(engine).plan(any(PlanRequest.class), seed.capture());
+        verify(engine).planWithSnapshot(any(PlanRequest.class), seed.capture());
         assertThat(seed.getValue().previousPlan()).isEqualTo(previous.plan());
         assertThat(seed.getValue().feedback()).containsExactly("旧问题");
         assertThat(session.state()).isEqualTo(PlanningSessionState.CLOSED);

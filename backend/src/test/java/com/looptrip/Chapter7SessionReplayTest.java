@@ -83,6 +83,7 @@ class Chapter7SessionReplayTest {
         PlanningSession session = startSession();
         controller.chat(session.id(), new PlanningChatRequest("预算提到 4000，其他不变", false));
         controller.chat(session.id(), new PlanningChatRequest("确认", true));
+        accept(session.id());
 
         assertThat(session.versions()).hasSize(2);
         long freshRunTokens = session.versions().getFirst().estimatedTokens();
@@ -100,6 +101,7 @@ class Chapter7SessionReplayTest {
         int callsAfterPendingIntent = engineCalls.get();
         controller.chat(session.id(), new PlanningChatRequest("确认", true));
         int callsAfterRevision = engineCalls.get();
+        accept(session.id());
         controller.chat(session.id(), new PlanningChatRequest("回滚吧", false));
         assertThat(engineCalls).hasValue(callsAfterRevision);
 
@@ -111,7 +113,14 @@ class Chapter7SessionReplayTest {
         Object body = controller.ask(request());
         @SuppressWarnings("unchecked")
         String sessionId = (String) ((Map<String, Object>) ((org.springframework.http.ResponseEntity<?>) body).getBody()).get("sessionId");
+        accept(sessionId);
         return store.get(sessionId);
+    }
+
+    /** 9-4：提交后图停在 awaitUser，替用户点"满意"收尾，会话才进入 CLOSED，后续 chat 续修/回滚才成立。 */
+    private void accept(String sessionId) {
+        // 硬字段传 null 表示"页面未改"：服务端 diff 跳过空值，判道结果与快照请求一致。
+        controller.resume(sessionId, new ResumeRequest("accept", null, null, null, null, null));
     }
 
     private PlanRequest request() {

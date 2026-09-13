@@ -83,6 +83,46 @@ class PlanningSessionStoreTests {
                 .extracting(PlanningRoundSnapshot::round).containsExactly(1, 2);
     }
 
+    @Test
+    void awaitUserPersistsSnapshotAndRestoresWaitingUserAcrossRestart() {
+        PlanningSessionStore store = store(20);
+        PlanningSession session = store.create(request());
+        store.start(session, false);
+        GraphExecutionSnapshot snapshot =
+                GraphExecutionSnapshot.at("awaitUser", GraphState.initial(request(), PlanningSeed.empty(), false));
+        store.awaitUser(session, awaitingResponse(), snapshot);
+
+        // 模拟进程重启：等待态 + 服务端快照必须原样带回来，才能从 awaitUser 断点恢复。
+        PlanningSession restored = store(20).get(session.id());
+
+        assertThat(restored.state()).isEqualTo(PlanningSessionState.WAITING_USER);
+        assertThat(restored.terminalState()).isEqualTo(PlanningTerminalState.AWAITING_USER);
+        assertThat(restored.snapshot()).isNotNull();
+        assertThat(restored.snapshot().node()).isEqualTo("awaitUser");
+        assertThat(restored.snapshot().compatible()).isTrue();
+        // 等待态不落版本：方案通过机器验收但用户尚未接受，只有恢复走 END 才由 complete 收口。
+        assertThat(restored.versions()).isEmpty();
+    }
+
+    @Test
+    void legacyWaitingUserWithoutSnapshotDegradesToClosedOnRestore() {
+        PlanningSessionStore store = store(20);
+        PlanningSession session = store.create(request());
+        store.start(session, false);
+        // 模拟旧版本文件：停在等待态却没有快照，无从恢复。
+        session.response(awaitingResponse());
+        session.terminalState(PlanningTerminalState.AWAITING_USER);
+        session.state(PlanningSessionState.WAITING_USER);
+        store.persist(session);
+
+        PlanningSession restored = store(20).get(session.id());
+
+        // 无快照的等待态退化为已收尾，用户按首次请求重来（对应"旧文件无 snapshot 按首次请求处理"）。
+        assertThat(restored.state()).isEqualTo(PlanningSessionState.CLOSED);
+        assertThat(restored.terminalState()).isEqualTo(PlanningTerminalState.GUARDED);
+        assertThat(restored.snapshot()).isNull();
+    }
+
     private PlanningSessionStore store(int maxLive) {
         ObjectMapper mapper = new ObjectMapper().findAndRegisterModules();
         PlanningSessionStore store = new PlanningSessionStore(mapper,
@@ -102,5 +142,14 @@ class PlanningSessionStoreTests {
                 List.of("待修问题"), List.of(), List.of(), List.of(), 123, "C1:x");
         return new PlanResponse(plan, "test", 10, PlanStatus.MAX_ROUNDS, "待修", 1,
                 List.of("待修问题"), List.of(round), PlanningTerminalState.GUARDED, null);
+    }
+
+    private PlanResponse awaitingResponse() {
+        TripPlan plan = TestTripPlans.complete(3);
+        PlanningRoundSnapshot round = new PlanningRoundSnapshot(1, request(), plan, "test", 10,
+                List.of(), List.of(), List.of(), List.of(), 100, "");
+        return new PlanResponse(plan, "test", 10, PlanStatus.AWAITING_USER,
+                "方案已通过验收，等待用户决定", 1, List.of(), List.of(round),
+                PlanningTerminalState.AWAITING_USER, null);
     }
 }

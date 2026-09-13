@@ -21,6 +21,8 @@ public final class PlanningSession {
     private volatile Instant updatedAt;
     private volatile PlanningIntent pendingIntent;
     private volatile String userId;
+    private volatile GraphExecutionSnapshot snapshot;
+    private volatile int userRevisionCount;
 
     PlanningSession(String id, PlanRequest request) {
         this(id, request, null);
@@ -57,6 +59,14 @@ public final class PlanningSession {
     void touch() { updatedAt = Instant.now(); }
     public PlanningIntent pendingIntent() { return pendingIntent; }
     public void pendingIntent(PlanningIntent value) { pendingIntent = value; touch(); }
+
+    /** awaitUser 停下时的服务端快照：内部恢复机制，绝不随 API 暴露给客户端。 */
+    public GraphExecutionSnapshot snapshot() { return snapshot; }
+    void snapshot(GraphExecutionSnapshot value) { snapshot = value; touch(); }
+
+    /** 用户外环修订次数，与机器内环返工轮次（GraphState.round）分开计。 */
+    public int userRevisionCount() { return userRevisionCount; }
+    void userRevisionCount(int value) { userRevisionCount = value; touch(); }
 
     public Map<String, Object> bestSummary() {
         if (response == null || response.plan() == null) return Map.of("available", false);

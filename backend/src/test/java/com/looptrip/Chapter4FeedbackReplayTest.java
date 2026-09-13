@@ -11,7 +11,7 @@ class Chapter4FeedbackReplayTest {
     @Test
     void success() {
         Chapter4ScriptedPlanningPolicy policy = policy(Chapter4ScriptedPlanningPolicy.Scenario.SUCCESS);
-        PlanResponse result = engine(policy).plan(request(3));
+        PlanResponse result = AwaitUserFlows.planThenAccept(engine(policy), request(3));
 
         assertThat(result.status()).isEqualTo(PlanStatus.COMPLETED);
         assertThat(result.roundsUsed()).isEqualTo(1);
@@ -22,7 +22,7 @@ class Chapter4FeedbackReplayTest {
     @Test
     void feedback() {
         Chapter4ScriptedPlanningPolicy policy = policy(Chapter4ScriptedPlanningPolicy.Scenario.FEEDBACK);
-        PlanResponse result = engine(policy).plan(request(3));
+        PlanResponse result = AwaitUserFlows.planThenAccept(engine(policy), request(3));
 
         assertThat(result.status()).isEqualTo(PlanStatus.COMPLETED);
         assertThat(result.roundsUsed()).isEqualTo(2);

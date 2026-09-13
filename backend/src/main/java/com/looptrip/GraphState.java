@@ -3,7 +3,18 @@ package com.looptrip;
 import java.util.ArrayList;
 import java.util.List;
 
-/** 贯穿全程的随身工单：不可变，节点只读，变化一律经 StateDelta 合并。 */
+import com.fasterxml.jackson.annotation.JsonAutoDetect;
+import com.fasterxml.jackson.annotation.JsonCreator;
+import com.fasterxml.jackson.annotation.JsonProperty;
+
+/**
+ * 贯穿全程的随身工单：不可变，节点只读，变化一律经 StateDelta 合并。
+ * 字段级 Jackson 可见性 + @JsonCreator：快照要跨进程持久化，而本类 getter 不全（seed/guardrailAbsent/ledgerEntries
+ * 无对应 getter），故按字段序列化、按构造器反序列化，保证 GraphState 无损往返。
+ */
+@JsonAutoDetect(fieldVisibility = JsonAutoDetect.Visibility.ANY,
+        getterVisibility = JsonAutoDetect.Visibility.NONE,
+        isGetterVisibility = JsonAutoDetect.Visibility.NONE)
 public final class GraphState implements GraphStateContract<GraphState> {
 
     private final PlanRequest request;
@@ -23,20 +34,35 @@ public final class GraphState implements GraphStateContract<GraphState> {
     private final PlanGenerationResult lastGenerated;
     private final PlanningFacts facts;
     private final Boolean coreFactsMissing;
+    private final UserIntent userIntent;
 
-    private GraphState(PlanRequest request, PlanningSeed seed, boolean guardrailAbsent, int round,
-            int firstEventIndex, List<PlanningRoundSnapshot> rounds, List<PlanningLedgerEntry> ledgerEntries,
-            List<String> feedback, TripPlan previousPlan, PlanningRoundSnapshot bestRound, long totalElapsedMs,
-            PreflightResult preflightStop, Boolean passed, PlanGenerationInput lastGenerationInput,
-            PlanGenerationResult lastGenerated, PlanningFacts facts, Boolean coreFactsMissing) {
+    @JsonCreator
+    private GraphState(@JsonProperty("request") PlanRequest request,
+            @JsonProperty("seed") PlanningSeed seed,
+            @JsonProperty("guardrailAbsent") boolean guardrailAbsent,
+            @JsonProperty("round") int round,
+            @JsonProperty("firstEventIndex") int firstEventIndex,
+            @JsonProperty("rounds") List<PlanningRoundSnapshot> rounds,
+            @JsonProperty("ledgerEntries") List<PlanningLedgerEntry> ledgerEntries,
+            @JsonProperty("feedback") List<String> feedback,
+            @JsonProperty("previousPlan") TripPlan previousPlan,
+            @JsonProperty("bestRound") PlanningRoundSnapshot bestRound,
+            @JsonProperty("totalElapsedMs") long totalElapsedMs,
+            @JsonProperty("preflightStop") PreflightResult preflightStop,
+            @JsonProperty("passed") Boolean passed,
+            @JsonProperty("lastGenerationInput") PlanGenerationInput lastGenerationInput,
+            @JsonProperty("lastGenerated") PlanGenerationResult lastGenerated,
+            @JsonProperty("facts") PlanningFacts facts,
+            @JsonProperty("coreFactsMissing") Boolean coreFactsMissing,
+            @JsonProperty("userIntent") UserIntent userIntent) {
         this.request = request;
         this.seed = seed;
         this.guardrailAbsent = guardrailAbsent;
         this.round = round;
         this.firstEventIndex = firstEventIndex;
-        this.rounds = rounds;
-        this.ledgerEntries = ledgerEntries;
-        this.feedback = feedback;
+        this.rounds = rounds == null ? List.of() : rounds;
+        this.ledgerEntries = ledgerEntries == null ? List.of() : ledgerEntries;
+        this.feedback = feedback == null ? List.of() : feedback;
         this.previousPlan = previousPlan;
         this.bestRound = bestRound;
         this.totalElapsedMs = totalElapsedMs;
@@ -44,13 +70,14 @@ public final class GraphState implements GraphStateContract<GraphState> {
         this.passed = passed;
         this.lastGenerationInput = lastGenerationInput;
         this.lastGenerated = lastGenerated;
-        this.facts = facts;
+        this.facts = facts == null ? PlanningFacts.empty() : facts;
         this.coreFactsMissing = coreFactsMissing;
+        this.userIntent = userIntent;
     }
 
     static GraphState initial(PlanRequest request, PlanningSeed seed, boolean guardrailAbsent) {
         return new GraphState(request, seed, guardrailAbsent, 0, 0, List.of(), List.of(),
-                seed.feedback(), seed.previousPlan(), null, 0, null, null, null, null, PlanningFacts.empty(), null);
+                seed.feedback(), seed.previousPlan(), null, 0, null, null, null, null, PlanningFacts.empty(), null, null);
     }
 
     @Override
@@ -75,7 +102,9 @@ public final class GraphState implements GraphStateContract<GraphState> {
                 d.lastGenerationInput() != null ? d.lastGenerationInput() : lastGenerationInput,
                 d.lastGenerated() != null ? d.lastGenerated() : lastGenerated,
                 d.factSlot() != null ? facts.with(d.factSlot()) : facts,
-                d.coreFactsMissing() != null ? d.coreFactsMissing() : coreFactsMissing);
+                d.coreFactsMissing() != null ? d.coreFactsMissing() : coreFactsMissing,
+                Boolean.TRUE.equals(d.clearUserIntent()) ? null
+                        : (d.userIntent() != null ? d.userIntent() : userIntent));
     }
 
     @Override
@@ -97,6 +126,12 @@ public final class GraphState implements GraphStateContract<GraphState> {
                     return Boolean.FALSE.equals(passed) && (legacyMaxRounds || coreMissing);
                 if (condition.equals("needs_revision"))
                     return Boolean.FALSE.equals(passed) && !legacyMaxRounds && !coreMissing;
+                break;
+            case "awaitUser":
+                // 断点选边只看写回的用户决定：满意去 END，小修改回 generate 复用事实；
+                // 需求变化不在此选边——由恢复接口拒绝，前端按 RevisionPolicy 新建请求。
+                if (condition.equals("accept")) return userIntent != null && userIntent.isAccept();
+                if (condition.equals("revise")) return userIntent != null && userIntent.isRevise();
                 break;
             default:
                 throw new IllegalStateException("未知的选边起点节点：" + fromNode);
@@ -164,5 +199,9 @@ public final class GraphState implements GraphStateContract<GraphState> {
 
     public boolean coreFactsMissing() {
         return Boolean.TRUE.equals(coreFactsMissing);
+    }
+
+    public UserIntent userIntent() {
+        return userIntent;
     }
 }

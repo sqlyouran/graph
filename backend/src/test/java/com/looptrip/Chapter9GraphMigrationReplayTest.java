@@ -44,7 +44,7 @@ class Chapter9GraphMigrationReplayTest {
             calls.incrementAndGet();
             return PlanGenerationResult.success(TestTripPlans.complete(3), "replay", 1);
         });
-        PlanResponse response = engine.plan(request("杭州"));
+        PlanResponse response = AwaitUserFlows.planThenAccept(engine, request("杭州"));
         assertThat(calls).hasValue(1);
         return response;
     }
@@ -58,7 +58,7 @@ class Chapter9GraphMigrationReplayTest {
             }
             return PlanGenerationResult.success(TestTripPlans.complete(3), "replay", 1);
         });
-        PlanResponse response = engine.plan(request("杭州"));
+        PlanResponse response = AwaitUserFlows.planThenAccept(engine, request("杭州"));
         assertThat(calls).hasValue(2);
         return response;
     }

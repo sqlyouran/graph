@@ -109,29 +109,109 @@ public class TravelPlanningEngine {
         toolPool.shutdownNow();
     }
 
+    /** 一次图执行的产出：正常终态 snapshot 为 null；停在 awaitUser 时带快照，供会话层持久化后等人决定。 */
+    public record GraphRunOutcome(PlanResponse response, GraphExecutionSnapshot snapshot) {
+    }
+
     public PlanResponse plan(PlanRequest request) {
         return plan(request, PlanningSeed.empty());
     }
 
     public PlanResponse plan(PlanRequest request, PlanningSeed seed) {
+        return planWithSnapshot(request, seed).response();
+    }
+
+    /** 与 plan 同一条主链路，但把"停在 awaitUser 时的快照"一并交回，供会话层持久化。 */
+    public GraphRunOutcome planWithSnapshot(PlanRequest request, PlanningSeed seed) {
         validate(request);
         List<PlanningEvent> events = new ArrayList<>();
         PlanningSeed effectiveSeed = seed == null ? PlanningSeed.empty() : seed;
         return eventSink.capture(events, () -> runGraph(request, effectiveSeed, events));
     }
 
-    private PlanResponse runGraph(PlanRequest request, PlanningSeed seed, List<PlanningEvent> events) {
+    /**
+     * 从 awaitUser 断点恢复：先验快照版本，再把用户决定写回状态，从断点节点直接选边继续。
+     * 满意→END；小修改→generate 复用已有事实（不重查）；需求变化不在此处理，明确拒绝后由前端新建请求。
+     */
+    public GraphRunOutcome resume(GraphExecutionSnapshot snapshot, UserIntent intent) {
+        if (snapshot == null) {
+            throw new PlanValidationException("没有可恢复的快照");
+        }
+        if (!snapshot.compatible()) {
+            throw new PlanValidationException("快照格式版本不兼容（schemaVersion=" + snapshot.schemaVersion()
+                    + "，当前=" + GraphExecutionSnapshot.CURRENT_SCHEMA_VERSION + "），拒绝恢复");
+        }
+        if (intent != null && intent.kind() == UserIntent.Kind.RESTART) {
+            throw new PlanValidationException("需求变化不走断点恢复，请新建规划请求");
+        }
+        UserIntent decision = intent == null ? UserIntent.accept() : intent;
+        List<PlanningEvent> events = new ArrayList<>();
+        return eventSink.capture(events, () -> resumeGraph(snapshot, decision, events));
+    }
+
+    private GraphRunOutcome runGraph(PlanRequest request, PlanningSeed seed, List<PlanningEvent> events) {
+        AtomicReference<PlanningStopReport> guardReport = new AtomicReference<>();
+        LightGraph.RunResult<GraphState> run = newLightGraph().run(buildDefinition(events),
+                GraphState.initial(request, seed, guardrail == null),
+                List.of(cancellationGuard(), guardrailGuard(guardReport, 0)));
+        return outcome(run, guardReport);
+    }
+
+    private GraphRunOutcome resumeGraph(GraphExecutionSnapshot snapshot, UserIntent intent, List<PlanningEvent> events) {
+        AtomicReference<PlanningStopReport> guardReport = new AtomicReference<>();
+        GraphState resumed = snapshot.state().apply(StateDelta.userDecision(intent));
+        emit(PlanningEventType.USER_DECISION, describeDecision(intent), Map.of("kind", intent.kind().name()));
+        // 小修改是用户外环修订：以"当前已完成轮数"为基线，让机器内环的 maxRounds 预算在本修订周期重新计满，
+        // 于是内环返工耗尽预算后用户仍能重入 generate 续修，而不是被 G4 挡死、会话被误判成 GUARDED。
+        // accept 不重入 generate，基线取 0 即可，对结果无影响。
+        int innerLoopRoundBase = intent.isRevise() ? resumed.ledgerSnapshot().entries().size() : 0;
+        LightGraph.RunResult<GraphState> run = newLightGraph().resume(buildDefinition(events),
+                resumed, snapshot.node(), List.of(cancellationGuard(), guardrailGuard(guardReport, innerLoopRoundBase)));
+        return outcome(run, guardReport);
+    }
+
+    private GraphDefinition<GraphState> buildDefinition(List<PlanningEvent> events) {
         TravelGraphFactory factory = graphFactory != null ? graphFactory : new TravelGraphFactory(null, eventSink);
-        GraphDefinition<GraphState> definition = factory.build(
+        return factory.build(
                 this::runPreflightNode,
                 state -> runGenerateNode(state, events),
                 state -> runValidateNode(state, events));
-        AtomicReference<PlanningStopReport> guardReport = new AtomicReference<>();
-        LightGraph<GraphState> graph = new LightGraph<>(25, toolPool, 5_000, 10_000);
-        LightGraph.RunResult<GraphState> run = graph.run(definition,
-                GraphState.initial(request, seed, guardrail == null),
-                List.of(cancellationGuard(), guardrailGuard(guardReport)));
-        return mapResponse(run, guardReport);
+    }
+
+    /** 页面只画正在跑的这张图：原样导出运行时图声明（导出只取结构，不触发任何节点动作）。 */
+    public GraphDefinition.Export exportGraphView() {
+        return buildDefinition(new ArrayList<>()).export();
+    }
+
+    private LightGraph<GraphState> newLightGraph() {
+        return new LightGraph<>(25, toolPool, 5_000, 10_000);
+    }
+
+    /** 停在 awaitUser 就封装快照交回；否则按图终态映射为常规响应。 */
+    private GraphRunOutcome outcome(LightGraph.RunResult<GraphState> run,
+            AtomicReference<PlanningStopReport> guardReport) {
+        if (run.interrupted()) {
+            GraphExecutionSnapshot snapshot = GraphExecutionSnapshot.at(run.terminalLabel(), run.state());
+            return new GraphRunOutcome(awaitingUserResponse(run.state()), snapshot);
+        }
+        return new GraphRunOutcome(mapResponse(run, guardReport), null);
+    }
+
+    private String describeDecision(UserIntent intent) {
+        return switch (intent.kind()) {
+            case ACCEPT -> "用户确认满意，收尾结束";
+            case REVISE -> "用户要求小修改，复用已有事实续修：" + intent.instruction();
+            case RESTART -> "用户提出需求变化";
+        };
+    }
+
+    private PlanResponse awaitingUserResponse(GraphState state) {
+        PlanningRoundSnapshot best = state.bestRound();
+        return new PlanResponse(
+                best.plan(), best.model(), state.totalElapsedMs(), PlanStatus.AWAITING_USER,
+                "方案已通过验收，等待用户决定（满意 / 小修改 / 需求变化）",
+                state.rounds().size(), best.problems(), state.rounds(),
+                PlanningTerminalState.AWAITING_USER, null);
     }
 
     private PreNodeGuard<GraphState> cancellationGuard() {
@@ -140,13 +220,20 @@ public class TravelPlanningEngine {
                 : Optional.empty();
     }
 
-    private PreNodeGuard<GraphState> guardrailGuard(AtomicReference<PlanningStopReport> guardReport) {
+    /**
+     * 机器内环（validate→generate 返工）的护栏。innerLoopRoundBase 是"本次用户修订周期开始前已完成的轮数"：
+     * 首次规划为 0，用户小修改重入时等于当时的账本轮数，于是 G4 的有效上限抬到 maxRounds+base，
+     * 只约束"本修订周期内的返工轮数"。用户外环修订因此不再被机器内环预算挡死（内外环分开计），
+     * 而 G1（连续无进展）/G2（Token）/G3（时限）仍按整场会话的累计账本判定，不受 base 影响。
+     */
+    private PreNodeGuard<GraphState> guardrailGuard(AtomicReference<PlanningStopReport> guardReport,
+            int innerLoopRoundBase) {
         return (node, state) -> {
             if (!node.equals("generate") || guardrail == null) {
                 return Optional.empty();
             }
-            Optional<PlanningStopReport> stopped =
-                    guardrail.beforeRound(state.ledgerSnapshot(), state.request().maxRounds());
+            Optional<PlanningStopReport> stopped = guardrail.beforeRound(
+                    state.ledgerSnapshot(), state.request().maxRounds() + innerLoopRoundBase);
             if (stopped.isPresent()) {
                 guardReport.set(stopped.get());
                 emit(PlanningEventType.GUARD_TRIGGERED, stopped.get().reason(), Map.of());

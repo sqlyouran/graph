@@ -65,7 +65,7 @@ type PlanResult = {
   markdown: string;
   model: string;
   durationMs: number;
-  status: "COMPLETED" | "MAX_ROUNDS";
+  status: "COMPLETED" | "MAX_ROUNDS" | "AWAITING_USER";
   stopReason: string;
   problems: string[];
   rounds: PlanningRound[];
@@ -73,6 +73,9 @@ type PlanResult = {
   terminalState?: string;
   versions?: PlanningVersion[];
   currentVersion?: number;
+  awaitingDecision?: boolean;
+  userRevisionCount?: number;
+  currentRequest?: PlanRequestData | null;
 };
 type PlanningVersion = { version:number; terminalState:string; estimatedTokens:number;
   requestDiff:Record<string, unknown>; request:PlanRequestData; plan:TripPlan | null; problems:string[]; model:string;
@@ -80,6 +83,12 @@ type PlanningVersion = { version:number; terminalState:string; estimatedTokens:n
 type PlanRequestData = { origin:string; destination:string; startDate:string; days:number; budget:number;
   maxHotelPrice:number; preferences:string; mustVisit:string[]; maxRounds:number };
 type LiveEvent = { round:number; type:string; message:string; details:Record<string, unknown> };
+
+// 运行时图同源导出（GET /api/graph）：结构（节点/边/Join）只来自这份 payload，前端只提供坐标和颜色。
+type GraphExport = { start: string; nodes: string[]; terminals: string[];
+  edges: { from: string; to: string; condition: string }[];
+  joins: { targetNode: string; sourceNodes: string[] }[] };
+type GraphNodeStatus = "idle" | "running" | "done" | "degraded" | "waiting";
 
 type PlanningEvent = {
   sequence: number;
@@ -230,7 +239,7 @@ type PlanResponse = {
   plan: TripPlan | null;
   model: string;
   elapsedMs: number;
-  status: "COMPLETED" | "MAX_ROUNDS";
+  status: "COMPLETED" | "MAX_ROUNDS" | "AWAITING_USER";
   stopReason: string;
   problems: string[];
   rounds: PlanningRound[];
@@ -304,7 +313,9 @@ async function waitForSession(sessionId: string, onEvent: (event: LiveEvent) => 
         resolve({markdown: plan.plan ? tripPlanToMarkdown(plan.plan) : "本轮未能生成可解析的结构化行程。",
           model:plan.model, durationMs:plan.elapsedMs, status:plan.status, stopReason:plan.stopReason,
           problems:plan.problems, rounds:plan.rounds, sessionId, terminalState:snapshot.terminalState,
-          versions:snapshot.versions, currentVersion:snapshot.currentVersion});
+          versions:snapshot.versions, currentVersion:snapshot.currentVersion,
+          awaitingDecision:snapshot.awaitingDecision, userRevisionCount:snapshot.userRevisionCount,
+          currentRequest:snapshot.currentRequest ?? null});
       }
     } catch (e) { source.close(); reject(e); } };
   });
@@ -453,6 +464,43 @@ function needsNewSession(result: PlanResult, form: FormValues) {
     || current.mustVisit.some(item => !requestedMustVisit.has(item));
 }
 
+function hardFieldChanges(result: PlanResult, form: FormValues): string[] {
+  // 等待态不落 versions，基线优先取服务端暴露的当前请求；收尾后才回退到当前版本的请求。
+  const current = result.currentRequest
+    ?? result.versions?.find(version => version.version === result.currentVersion)?.request;
+  if (!current) return [];
+  const changed: string[] = [];
+  if (current.origin !== form.origin.trim()) changed.push("出发地");
+  if (current.destination !== form.destination.trim()) changed.push("目的地");
+  if (current.startDate !== form.startDate) changed.push("出发日期");
+  if (current.days !== Number(form.days)) changed.push("天数");
+  return changed;
+}
+
+/** 软字段变化不是判道、是修订内容：汇总成句子并入小修改指令，让表单成为"改了什么"的唯一入口。 */
+function softFieldChanges(result: PlanResult, form: FormValues): string[] {
+  const current = result.currentRequest
+    ?? result.versions?.find(version => version.version === result.currentVersion)?.request;
+  if (!current) return [];
+  const changed: string[] = [];
+  const budget = Number(form.budget);
+  if (form.budget.trim() && !Number.isNaN(budget) && current.budget !== budget) {
+    changed.push(`总预算由${current.budget}元改为${budget}元`);
+  }
+  const hotel = Number(form.maxHotelPrice);
+  if (form.maxHotelPrice.trim() && !Number.isNaN(hotel) && current.maxHotelPrice !== hotel) {
+    changed.push(`酒店每晚上限由${current.maxHotelPrice}元改为${hotel}元`);
+  }
+  const preferences = form.preferences.trim();
+  if (current.preferences !== preferences) changed.push(`偏好改为“${preferences}”`);
+  const requested = new Set(parseMustVisit(form.mustVisit));
+  const currentMustVisit = current.mustVisit ?? [];
+  if (currentMustVisit.some(item => !requested.has(item)) || [...requested].some(item => !currentMustVisit.includes(item))) {
+    changed.push(`必去景点改为“${requested.size > 0 ? [...requested].join("、") : "无"}”`);
+  }
+  return changed;
+}
+
 function currentRequestValues(result: PlanResult): FormValues | null {
   const current = result.versions?.find(version => version.version === result.currentVersion)?.request;
   if (!current) return null;
@@ -482,6 +530,7 @@ function isIsoDate(value: string) {
 export function App() {
   const [meta, setMeta] = useState<Meta | null>(null);
   const [metaError, setMetaError] = useState(false);
+  const [graphDef, setGraphDef] = useState<GraphExport | null>(null);
   const [form, setForm] = useState(initialForm);
   const [fieldErrors, setFieldErrors] = useState<FieldErrors>({});
   const [viewState, setViewState] = useState<ViewState>("idle");
@@ -496,9 +545,13 @@ export function App() {
   const [loadingPreviewVersion, setLoadingPreviewVersion] = useState<number | null>(null);
   const [loadingMode, setLoadingMode] = useState<"new" | "revision">("new");
   const [streamOpen, setStreamOpen] = useState(false);
+  const [streamEpoch, setStreamEpoch] = useState(0);
   const [chatUtterance, setChatUtterance] = useState("");
   const [chatBusy, setChatBusy] = useState(false);
   const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
+  // 同一时刻页面只留一个文本入口：等待点时它在右侧决定区（随小修改发送），收口后才回到左侧会话区，
+  // 避免"左下直接说"与等待态补充输入框两个自由文本框职责交叉、让用户猜该写哪边。
+  const awaitingNow = Boolean(result && (result.terminalState === "AWAITING_USER" || result.awaitingDecision));
   const chatLogRef = useRef<HTMLDivElement>(null);
   const streamSessionId = activeSessionId || result?.sessionId || "";
   const requestGeneration = useRef(0);
@@ -520,6 +573,16 @@ export function App() {
     return () => controller.abort();
   }, []);
 
+  // 打开页面就把执行器那份图声明拉回来：图视图只按节点 ID 摆位置、上颜色，结构以后端导出为准。
+  useEffect(() => {
+    const controller = new AbortController();
+    fetch("/api/graph", { signal: controller.signal })
+      .then(response => (response.ok ? response.json() : null))
+      .then(data => { if (data) setGraphDef(data as GraphExport); })
+      .catch(() => { /* 演示页缺图不阻塞主流程：面板隐藏即可 */ });
+    return () => controller.abort();
+  }, []);
+
   useEffect(() => {
     if (viewState !== "loading") return;
     const startedAt = Date.now();
@@ -530,12 +593,19 @@ export function App() {
     return () => window.clearInterval(timer);
   }, [viewState]);
 
+  // 每次进入 loading 都让事件流抽屉重连：subscribe 会回放整段历史，续修腿因此能接着看，且事实查询事件只出现一次。
+  useEffect(() => {
+    if (viewState === "loading") setStreamEpoch(epoch => epoch + 1);
+  }, [viewState]);
+
   useEffect(() => {
     chatLogRef.current?.scrollTo({ top: chatLogRef.current.scrollHeight });
   }, [chatMessages]);
 
   function updateField(field: keyof FormValues, value: string) {
     setForm((current) => ({ ...current, [field]: value }));
+    // 表单一改，上一次操作的红字提示就过期了（判道会实时重算），顺手清掉避免残留误导。
+    if (actionError) setActionError("");
     if (fieldErrors[field]) {
       setFieldErrors((current) => ({ ...current, [field]: undefined }));
     }
@@ -692,6 +762,39 @@ export function App() {
     } catch (error) {
       if (requestGeneration.current !== generation) return;
       setPlanError(error instanceof Error ? error.message : "续修失败"); setViewState("error");
+    }
+  }
+
+  async function handleResume(decision: "accept" | "revise" | "restart", instruction: string) {
+    if (!result?.sessionId) return;
+    const generation = ++requestGeneration.current;
+    setActionError("");
+    const sessionId = result.sessionId;
+    try {
+      const response = await fetch(`/api/plan/${sessionId}/resume`, {
+        method: "POST", headers: { "Content-Type": "application/json", "X-User-Id": COURSE_USER_ID },
+        body: JSON.stringify({ decision, instruction, origin: form.origin.trim(), destination: form.destination.trim(),
+          startDate: form.startDate, days: Number(form.days) }),
+      });
+      const payload = await response.json();
+      if (!response.ok) {
+        // 需求变化会被恢复接口明确拒绝：把后端提示原样展示，用户改用上方表单以新需求重开。
+        setActionError([payload.message, payload.suggestion].filter(Boolean).join("；"));
+        return;
+      }
+      if (requestGeneration.current !== generation) return;
+      setViewState("loading"); setCancelPending(false); setLoadingMode("revision");
+      const eventOffset = Number(payload.eventOffset ?? 0);
+      const resumed = await waitForSession(sessionId, event => {
+        if (requestGeneration.current === generation) setLiveEvents(current => addLiveEvent(current, event));
+      }, eventOffset);
+      if (requestGeneration.current !== generation) return;
+      const merged = mergeSessionResult(resumed, result, false);
+      setResult(merged);
+      setViewState("done");
+    } catch (error) {
+      if (requestGeneration.current !== generation) return;
+      setPlanError(error instanceof Error ? error.message : "恢复失败"); setViewState("error");
     }
   }
 
@@ -891,22 +994,24 @@ export function App() {
             </button>
           </form>
           {result?.sessionId && <div className="mt-8 border-t border-zinc-200 pt-5">
-            <p className="text-xs font-semibold text-zinc-700">也可以直接说</p>
+            <p className="text-xs font-semibold text-zinc-700">{awaitingNow ? "会话对话（暂停中）" : "也可以直接说"}</p>
             {chatMessages.length > 0 && <div ref={chatLogRef} className="mt-2 flex max-h-80 flex-col gap-2 overflow-y-auto pr-1">
               {chatMessages.map((message, index) => message.role === "user"
                 ? <div key={index} className="max-w-[85%] self-end rounded-md bg-zinc-900 px-3 py-1.5 text-xs leading-5 text-white">{message.text}</div>
                 : <div key={index} className="max-w-[92%] self-start border-l-2 border-emerald-300 bg-emerald-50 px-3 py-2 text-xs leading-5 text-zinc-700">
                     {message.echo && <p className="font-medium">{message.echo}</p>}
                     <p>{message.text}</p>
-                    {message.confirm && index === chatMessages.length - 1 && !chatBusy &&
+                    {message.confirm && index === chatMessages.length - 1 && !chatBusy && !awaitingNow &&
                       <button type="button" onClick={() => void sendChat(true, message.pendingUtterance)} className="mt-2 bg-zinc-900 px-3 py-1.5 text-xs text-white">确认执行</button>}
                   </div>)}
             </div>}
-            <div className="mt-2 flex gap-2">
+            {awaitingNow ? <p className="mt-2 text-xs leading-5 text-zinc-500">
+              方案正停在等待点：这一轮的补充请写在右侧决定区输入框（随“小修改”发送）；提问、回滚、取消等会话对话在方案收口后继续。
+            </p> : <div className="mt-2 flex gap-2">
               <input className={inputClass(false)} value={chatUtterance} onChange={event => setChatUtterance(event.target.value)}
                 placeholder="例如：太贵了、还是上一版好" disabled={chatBusy} onKeyDown={event => { if (event.key === "Enter") { event.preventDefault(); void sendChat(); } }} />
               <button type="button" onClick={() => void sendChat()} disabled={chatBusy} className="shrink-0 bg-zinc-900 px-3 text-xs font-medium text-white disabled:opacity-40">{chatBusy ? "发送中" : "发送"}</button>
-            </div>
+            </div>}
           </div>}
         </aside>
 
@@ -932,6 +1037,11 @@ export function App() {
             </div>
           </div>
 
+          {graphDef && <RuntimeGraphPanel def={graphDef}
+            states={deriveNodeStates(liveEvents, viewState, result)}
+            notes={deriveNodeNotes(liveEvents)}
+            cancelled={liveEvents.some(event => event.type === "CANCELLED")} />}
+
           <div className="min-h-[520px] border border-zinc-200 bg-white">
             {viewState === "idle" && <IdleView />}
             {viewState === "loading" && <LoadingView events={liveEvents} request={requestText} seconds={planningSeconds}
@@ -939,8 +1049,9 @@ export function App() {
               previousResult={result} previewVersion={loadingPreviewVersion} onPreviewVersion={setLoadingPreviewVersion}
               mode={loadingMode} />}
             {viewState === "done" && result && <DoneView result={result} request={requestText}
-              actionError={actionError} onRevision={handleRevision} onRollback={handleRollback}
-              startsNewSession={needsNewSession(result, form)} />}
+              actionError={actionError} onResume={handleResume} onRevision={handleRevision} onRollback={handleRollback}
+              startsNewSession={needsNewSession(result, form)} hardChanges={hardFieldChanges(result, form)}
+              softChanges={softFieldChanges(result, form)} />}
             {viewState === "error" && <ErrorView message={planError} onRetry={() => setViewState("idle")} />}
           </div>
         </section>
@@ -953,8 +1064,172 @@ export function App() {
           <ProcessView state={viewState} result={result} />
         </aside>
       </div>
-      {streamOpen && streamSessionId && <EventStreamDrawer sessionId={streamSessionId} onClose={() => setStreamOpen(false)} />}
+      {streamOpen && streamSessionId && <EventStreamDrawer sessionId={streamSessionId} epoch={streamEpoch} onClose={() => setStreamOpen(false)} />}
     </main>
+  );
+}
+
+/** 节点状态全部从现有 SSE 事件推导（不改事件名）：谁在跑、谁交卷、谁降级、谁在等用户。 */
+function deriveNodeStates(events: LiveEvent[], viewState: ViewState, result: PlanResult | null): Record<string, GraphNodeStatus> {
+  const states: Record<string, GraphNodeStatus> = {};
+  const started = events.length > 0;
+  states.START = started ? "done" : "idle";
+  states.preflight = !started ? "idle"
+    : events.some(event => event.type === "PREFLIGHT_PASSED") ? "done"
+    : viewState === "loading" ? "running" : "idle";
+  for (const event of events) {
+    const source = typeof event.details.source === "string" ? event.details.source : "";
+    if (event.type === "FACT_QUERY_STARTED" && source) states[source] = "running";
+    else if (event.type === "FACT_QUERY_COMPLETED" && source) states[source] = "done";
+    else if (event.type === "FACT_QUERY_FAILED" && source) states[source] = "degraded";
+    else if (event.type === "FACTS_ASSEMBLED") {
+      // 交卷名单兜底：截止线缺席（没来得及发失败事件）的路，在这里按"未查询/降级"落橙色。
+      for (const key of ["flights", "hotels", "attractions", "weather"]) {
+        const status = event.details[key];
+        if (typeof status === "string") states[key] = status.startsWith("降级") || status === "未查询" ? "degraded" : "done";
+      }
+    } else if (event.type === "ROUND_STARTED" || event.type === "GENERATION_STARTED") { states.generate = "running"; states.validate = "idle"; }
+    else if (event.type === "GENERATION_COMPLETED" || event.type === "SELECTION_COMPLETED") { states.generate = "done"; states.validate = "running"; }
+    else if (event.type === "REVIEW_COMPLETED") states.validate = "done";
+    // MAX_ROUNDS_REACHED 是返工预算说明、不是节点失败：之后照样可能 COMPLETED 并停在 awaitUser。
+    // 只有 GUARD_TRIGGERED（真正把运行拦停在受保护结束）才把 GUARDED 落橙。
+    else if (event.type === "GUARD_TRIGGERED") states.GUARDED = "degraded";
+    else if (event.type === "AWAITING_USER") states.awaitUser = "waiting";
+    // COMPLETED 是"方案完成"、不是"会话收口"：它可能先于 AWAITING_USER 到达，END 只在用户满意收口时点亮。
+    else if (event.type === "COMPLETED") { states.generate = "done"; states.validate = "done"; }
+    else if (event.type === "USER_DECISION") {
+      states.awaitUser = "done";
+      if (event.details.kind === "ACCEPT") states.END = "done";
+    }
+  }
+  if (viewState === "done" && result) {
+    if (result.terminalState === "AWAITING_USER" || result.awaitingDecision) states.awaitUser = "waiting";
+    else if (result.status === "COMPLETED") { states.awaitUser = "done"; states.END = "done"; }
+  }
+  return states;
+}
+
+/** 降级/缺席的原因留在格子上：FACT_QUERY_FAILED 带 reason，交卷名单（FACTS_ASSEMBLED）是最终口径。 */
+function deriveNodeNotes(events: LiveEvent[]): Record<string, string> {
+  const notes: Record<string, string> = {};
+  for (const event of events) {
+    const source = typeof event.details.source === "string" ? event.details.source : "";
+    if (event.type === "FACT_QUERY_FAILED" && source) {
+      notes[source] = shortNote(typeof event.details.reason === "string" ? event.details.reason : "查询失败");
+    } else if (event.type === "FACTS_ASSEMBLED") {
+      for (const key of ["flights", "hotels", "attractions", "weather"]) {
+        const status = event.details[key];
+        if (typeof status !== "string") continue;
+        if (status.startsWith("降级：")) notes[key] = shortNote(status.slice(3));
+        else if (status === "未查询") notes[key] = "截止线缺席";
+        else delete notes[key];
+      }
+    }
+  }
+  return notes;
+}
+
+function shortNote(reason: string): string {
+  return reason.length > 8 ? reason.slice(0, 8) + "…" : reason;
+}
+
+// 前端只贡献两样东西：按节点 ID 的坐标、按状态的颜色。图的结构（有哪些节点、哪些边）只来自 /api/graph。
+const GRAPH_POSITIONS: Record<string, { x: number; y: number }> = {
+  START: { x: 12, y: 96 }, preflight: { x: 96, y: 96 },
+  flights: { x: 244, y: 22 }, hotels: { x: 244, y: 70 }, attractions: { x: 244, y: 118 }, weather: { x: 244, y: 166 },
+  generate: { x: 400, y: 96 }, validate: { x: 496, y: 96 }, awaitUser: { x: 592, y: 96 },
+  END: { x: 676, y: 96 }, GUARDED: { x: 496, y: 190 }, PREFLIGHT_FAILED: { x: 96, y: 190 },
+};
+const GRAPH_LABELS: Record<string, string> = {
+  START: "开始", preflight: "预检", flights: "航班", hotels: "酒店", attractions: "景点", weather: "天气",
+  generate: "生成", validate: "验收", awaitUser: "等用户", END: "完成", GUARDED: "受保护结束", PREFLIGHT_FAILED: "预检未过",
+};
+const GRAPH_NODE_W = 76;
+const GRAPH_NODE_H = 28;
+const GRAPH_STATUS_STYLE: Record<GraphNodeStatus, { box: string; text: string; label: string; chip: string }> = {
+  idle: { box: "fill-zinc-50 stroke-zinc-300", text: "fill-zinc-500", label: "空闲", chip: "bg-zinc-200" },
+  running: { box: "fill-sky-50 stroke-sky-500", text: "fill-sky-700", label: "执行中", chip: "bg-sky-500" },
+  done: { box: "fill-emerald-50 stroke-emerald-500", text: "fill-emerald-700", label: "成功", chip: "bg-emerald-500" },
+  degraded: { box: "fill-amber-50 stroke-amber-500", text: "fill-amber-700", label: "降级/缺席", chip: "bg-amber-500" },
+  waiting: { box: "fill-violet-50 stroke-violet-500", text: "fill-violet-700", label: "等待用户", chip: "bg-violet-500" },
+};
+
+function graphNodeCenter(id: string, fallbackIndex: number): { cx: number; cy: number; x: number; y: number } {
+  const pos = GRAPH_POSITIONS[id] ?? { x: 12 + fallbackIndex * 92, y: 214 };
+  return { x: pos.x, y: pos.y, cx: pos.x + GRAPH_NODE_W / 2, cy: pos.y + GRAPH_NODE_H / 2 };
+}
+
+/** 前向边走直线，回程边（返工/续修）从上方绕过，去底部终态的边走下方——箭头方向就是图的读法。 */
+function graphEdgePath(fromId: string, toId: string, fallbackFrom: number, fallbackTo: number): string {
+  const s = graphNodeCenter(fromId, fallbackFrom);
+  const t = graphNodeCenter(toId, fallbackTo);
+  if (t.cx - s.cx > GRAPH_NODE_W) return `M ${s.x + GRAPH_NODE_W} ${s.cy} L ${t.x - 5} ${t.cy}`;
+  if (t.cy - s.cy > GRAPH_NODE_H) return `M ${s.cx} ${s.y + GRAPH_NODE_H} L ${t.cx} ${t.y - 5}`;
+  if (s.cy - t.cy > GRAPH_NODE_H) return `M ${s.cx} ${s.y} L ${t.cx} ${t.y - 5}`;
+  const detourY = Math.min(s.y, t.y) - 14;
+  return `M ${s.cx} ${s.y} L ${s.cx} ${detourY} L ${t.cx} ${detourY} L ${t.cx} ${t.y - 5}`;
+}
+
+function RuntimeGraphPanel({ def, states, notes, cancelled }: {
+  def: GraphExport; states: Record<string, GraphNodeStatus>; notes: Record<string, string>; cancelled: boolean;
+}) {
+  const nodeIds = [def.start, ...def.nodes, ...def.terminals];
+  return (
+    <div className="mb-4 border border-zinc-200 bg-white p-3" aria-label="运行时图">
+      <div className="mb-1 flex flex-wrap items-center justify-between gap-2">
+        <p className="text-xs font-semibold text-zinc-700">运行时图
+          <span className="ml-2 font-normal text-zinc-400">执行器跑哪张图，页面画哪张图</span>
+        </p>
+        <p className="font-mono text-[11px] text-zinc-500">
+          同源导出 · {def.nodes.length} 节点 · {def.edges.length} 边
+          {cancelled && <span className="ml-2 text-zinc-700">取消已受理 · 晚到结果不再合入</span>}
+        </p>
+      </div>
+      <svg viewBox="0 0 764 244" className="w-full" role="img" aria-label="运行图节点状态">
+        <defs>
+          <marker id="gv-arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+            <path d="M 0 0 L 8 4 L 0 8 z" className="fill-zinc-400" />
+          </marker>
+        </defs>
+        {def.edges.map((edge, index) => (
+          <path key={`${edge.from}-${edge.to}-${edge.condition}-${index}`}
+            d={graphEdgePath(edge.from, edge.to, nodeIds.indexOf(edge.from), nodeIds.indexOf(edge.to))}
+            strokeWidth={1.2} markerEnd="url(#gv-arrow)" className="stroke-zinc-300" fill="none" />
+        ))}
+        {nodeIds.map((id, index) => {
+          const status = states[id] ?? "idle";
+          const style = GRAPH_STATUS_STYLE[status];
+          const center = graphNodeCenter(id, index);
+          const terminal = def.terminals.includes(id) || id === def.start;
+          return (
+            <g key={id}>
+              <rect x={center.x} y={center.y} width={GRAPH_NODE_W} height={GRAPH_NODE_H} rx={4}
+                strokeWidth={1.5} strokeDasharray={terminal ? "4 3" : undefined}
+                className={`${style.box} ${status === "running" ? "animate-pulse" : ""}`} />
+              <text x={center.cx} y={center.cy + 4} textAnchor="middle" fontSize={11.5} fontWeight={600} className={style.text}>
+                {GRAPH_LABELS[id] ?? id}
+              </text>
+              <text x={center.cx} y={center.y + GRAPH_NODE_H + 11} textAnchor="middle" fontSize={8.5} className="fill-zinc-400">{id}</text>
+            </g>
+          );
+        })}
+        {def.joins.map(join => {
+          const target = graphNodeCenter(join.targetNode, nodeIds.indexOf(join.targetNode));
+          return (
+            <text key={join.targetNode} x={target.cx - 80} y={240} textAnchor="middle" fontSize={9.5} className="fill-zinc-500">
+              交卷名单：{join.sourceNodes.length} 路全有交代，{join.targetNode} 才启动一次
+            </text>
+          );
+        })}
+      </svg>
+      <div className="mt-1 flex flex-wrap items-center gap-3 text-[11px] text-zinc-500">
+        {(Object.keys(GRAPH_STATUS_STYLE) as GraphNodeStatus[]).map(status => (
+          <span key={status} className="flex items-center gap-1.5">
+            <span className={`size-2 rounded-full ${GRAPH_STATUS_STYLE[status].chip}`} />{GRAPH_STATUS_STYLE[status].label}
+          </span>
+        ))}
+      </div>
+    </div>
   );
 }
 
@@ -1100,16 +1375,25 @@ function LoadingView({ events, request, seconds, cancelPending, canCancel, onCan
   );
 }
 
-function DoneView({ result, request, actionError, onRevision, onRollback, startsNewSession }: { result: PlanResult; request: string;
-  actionError:string; onRevision:()=>void; onRollback:(version:number)=>void; startsNewSession:boolean }) {
+function DoneView({ result, request, actionError, onResume, onRevision, onRollback, startsNewSession, hardChanges, softChanges }: { result: PlanResult; request: string;
+  actionError:string; onResume:(decision:"accept"|"revise"|"restart", instruction:string)=>void;
+  onRevision:()=>void; onRollback:(version:number)=>void; startsNewSession:boolean; hardChanges:string[]; softChanges:string[] }) {
+  const [reviseText, setReviseText] = useState("");
   const completed = result.status === "COMPLETED";
+  const awaiting = result.terminalState === "AWAITING_USER" || Boolean(result.awaitingDecision);
+  const hardChanged = awaiting && hardChanges.length > 0;
+  // 软字段变化不进判道、进修订内容：与输入框自由文本一起拼成小修改指令。
+  const softChanged = awaiting && softChanges.length > 0;
+  const composeRevision = () =>
+    [...(softChanged ? softChanges : []), ...(reviseText.trim() ? [reviseText.trim()] : [])].join("；");
   const cancelled = result.terminalState === "CANCELLED";
-  const outcomeLabel = completed ? "规划完成" : cancelled ? "规划已取消" : "规划暂未通过";
+  const positive = completed || awaiting;
+  const outcomeLabel = awaiting ? "方案已就绪 · 等待你的决定" : completed ? "规划完成" : cancelled ? "规划已取消" : "规划暂未通过";
   return (
     <div>
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-zinc-100 px-6 py-4 sm:px-8">
-        <div className={`flex items-center gap-2 text-sm font-medium ${completed ? "text-emerald-700" : "text-orange-700"}`}>
-          {completed ? <CheckCircle2 size={17} aria-hidden="true" /> : <AlertCircle size={17} aria-hidden="true" />}
+        <div className={`flex items-center gap-2 text-sm font-medium ${positive ? "text-emerald-700" : "text-orange-700"}`}>
+          {awaiting ? <Clock3 size={17} aria-hidden="true" /> : completed ? <CheckCircle2 size={17} aria-hidden="true" /> : <AlertCircle size={17} aria-hidden="true" />}
           {outcomeLabel}
         </div>
         <div className="flex items-center gap-2 text-xs text-zinc-600">
@@ -1119,12 +1403,46 @@ function DoneView({ result, request, actionError, onRevision, onRollback, starts
           </span>
         </div>
       </div>
-      <div className={`border-b px-6 py-3 text-xs sm:px-8 ${completed ? "border-emerald-100 bg-emerald-50 text-emerald-800" : "border-orange-100 bg-orange-50 text-orange-800"}`}>
-        {cancelled ? "这是取消时保留的当前最优方案，并非已通过全部验收的最终方案。你可以修改左侧需求后继续规划或生成新行程。" : `${result.stopReason} · 共执行 ${result.rounds.length} 轮`}
-        {!completed && !cancelled && result.problems.length > 0 && result.rounds.length > 0 &&
+      <div className={`border-b px-6 py-3 text-xs sm:px-8 ${positive ? "border-emerald-100 bg-emerald-50 text-emerald-800" : "border-orange-100 bg-orange-50 text-orange-800"}`}>
+        {cancelled ? "这是取消时保留的当前最优方案，并非已通过全部验收的最终方案。你可以修改左侧需求后继续规划或生成新行程。"
+          : awaiting ? `${result.stopReason} · 共执行 ${result.rounds.length} 轮 · 已暂停在等待节点`
+          : `${result.stopReason} · 共执行 ${result.rounds.length} 轮`}
+        {!completed && !awaiting && !cancelled && result.problems.length > 0 && result.rounds.length > 0 &&
           ` · ${roundIssueLabel(result.rounds.at(-1)!)}`}
       </div>
-      {result.sessionId && <div className="flex flex-wrap items-center gap-2 border-b border-zinc-100 px-6 py-3 sm:px-8">
+      {awaiting && result.sessionId && <div className="border-b border-emerald-100 bg-emerald-50/50 px-6 py-4 sm:px-8">
+        <p className="text-xs font-semibold text-emerald-900">方案已通过验收并暂停，接下来由你决定</p>
+        <div className="mt-3 flex flex-wrap items-center gap-2">
+          <button type="button" disabled={hardChanged} onClick={() => onResume("accept", "")}
+            className="flex items-center gap-1.5 bg-emerald-700 px-4 py-2 text-xs font-medium text-white transition-colors hover:bg-emerald-800 disabled:cursor-not-allowed disabled:opacity-40">
+            <CheckCircle2 size={15} aria-hidden="true" />满意，就这样
+          </button>
+          <div className="flex min-w-[240px] flex-1 items-center gap-2">
+            <input className={inputClass(false)} value={reviseText} disabled={hardChanged} onChange={event => setReviseText(event.target.value)}
+              placeholder="补充一句表单表达不了的：例如第二天轻松些、留半天湖边散步"
+              onKeyDown={event => { if (event.key === "Enter" && !hardChanged && (reviseText.trim() || softChanged)) { event.preventDefault(); onResume("revise", composeRevision()); setReviseText(""); } }} />
+            <button type="button" disabled={hardChanged || (!reviseText.trim() && !softChanged)}
+              onClick={() => { onResume("revise", composeRevision()); setReviseText(""); }}
+              className="shrink-0 border border-zinc-300 bg-white px-3 py-2.5 text-xs font-medium text-zinc-700 transition-colors hover:bg-zinc-100 disabled:cursor-not-allowed disabled:opacity-40">
+              小修改
+            </button>
+          </div>
+          <button type="button" onClick={() => onResume("restart", "")}
+            className={`border px-3 py-2 text-xs font-medium transition-colors ${hardChanged ? "border-red-300 bg-red-50 text-red-700 hover:bg-red-100" : "border-zinc-300 bg-white text-zinc-600 hover:bg-zinc-100"}`}>
+            需求变了
+          </button>
+        </div>
+        {hardChanged ? <p className="mt-2 text-xs leading-5 text-red-600">
+          检测到{hardChanges.join("、")}变化：旧事实已失效，不能确认或续修。请点“需求变了”按新需求重跑（从 START → preflight），事实会重新查询。
+        </p> : <p className="mt-2 text-xs leading-5 text-zinc-500">
+          不用自己判断走哪条：左侧表单负责“改了什么”——出发地 / 日期 / 目的地 / 天数变化自动切到“需求变了”，预算 / 酒店上限 / 偏好 / 必去景点变化随已查事实带入“小修改”；输入框负责表单表达不了的补充（节奏、玩法细节）。
+        </p>}
+        {softChanged && !hardChanged && <p className="mt-2 text-xs leading-5 text-emerald-700">
+          将随小修改带入：{softChanges.join("；")}（复用已查事实，不重新查询）。
+        </p>}
+        {actionError && <p className="mt-2 text-xs leading-5 text-red-600">{actionError}</p>}
+      </div>}
+      {result.sessionId && !awaiting && <div className="flex flex-wrap items-center gap-2 border-b border-zinc-100 px-6 py-3 sm:px-8">
         <button type="button" onClick={onRevision} className="bg-zinc-900 px-3 py-2 text-xs font-medium text-white">
           {startsNewSession ? "按左侧需求生成新行程" : "按左侧需求续修"}
         </button>
@@ -1317,7 +1635,7 @@ function RevisionDiff({ details }: { details: Record<string, unknown> }) {
   );
 }
 
-function EventStreamDrawer({ sessionId, onClose }: { sessionId: string; onClose: () => void }) {
+function EventStreamDrawer({ sessionId, epoch, onClose }: { sessionId: string; epoch: number; onClose: () => void }) {
   const [events, setEvents] = useState<LiveEvent[]>([]);
   const [filter, setFilter] = useState("");
   const [expanded, setExpanded] = useState<number | null>(null);
@@ -1334,7 +1652,7 @@ function EventStreamDrawer({ sessionId, onClose }: { sessionId: string; onClose:
     };
     source.onerror = () => source.close();
     return () => source.close();
-  }, [sessionId]);
+  }, [sessionId, epoch]);
 
   useEffect(() => {
     const el = listRef.current;

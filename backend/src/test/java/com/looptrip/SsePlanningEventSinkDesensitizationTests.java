@@ -80,6 +80,22 @@ class SsePlanningEventSinkDesensitizationTests {
     }
 
     @Test
+    void graphViewKeysPassThroughForNodeColoring() {
+        sink.forSession(session, () -> {
+            sink.emit(PlanningEventType.FACT_QUERY_STARTED, "事实查询出发：flights", Map.of("source", "flights"));
+            sink.emit(PlanningEventType.FACTS_ASSEMBLED, "四路事实交卷",
+                    Map.of("flights", "有数据", "hotels", "有数据", "attractions", "有数据", "weather", "降级：暂无数据"));
+            sink.emit(PlanningEventType.USER_DECISION, "用户决定：满意收口", Map.of("kind", "ACCEPT"));
+            return null;
+        });
+
+        // 运行时图按 source/四路状态/kind 给节点着色：这些键必须过白名单，敏感键照旧被剥掉。
+        assertThat(session.events().get(0).details()).containsEntry("source", "flights");
+        assertThat(session.events().get(1).details()).containsKeys("flights", "hotels", "attractions", "weather");
+        assertThat(session.events().get(2).details()).containsEntry("kind", "ACCEPT");
+    }
+
+    @Test
     void heartbeatIsNeverPublished() {
         sink.forSession(session, () -> {
             sink.emit(PlanningEventType.HEARTBEAT, "", Map.of());

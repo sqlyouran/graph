@@ -1,5 +1,5 @@
 package com.looptrip;
 
 public enum PlanningSessionState {
-    CREATED, RUNNING, REVISING, CLOSED
+    CREATED, RUNNING, REVISING, WAITING_USER, CLOSED
 }

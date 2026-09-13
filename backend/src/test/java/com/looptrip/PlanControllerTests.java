@@ -1,16 +1,25 @@
 package com.looptrip;
 
+import java.nio.file.Path;
+import java.time.Clock;
+import java.time.Duration;
+import java.time.LocalDate;
 import java.util.List;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.api.io.TempDir;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.http.MediaType;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.hamcrest.Matchers.containsString;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
@@ -76,5 +85,84 @@ class PlanControllerTests {
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.errorCode").value("BAD_REQUEST"))
                 .andExpect(jsonPath("$.message").value("request body is missing or malformed"));
+    }
+
+    // ---- awaitUser 断点恢复的权威判道：硬字段 diff 说了算，按钮只是快捷方式 ----
+
+    @Test
+    void resumeRejectsReviseWhenHardFieldsChangedEvenIfButtonSaysRevise() throws Exception {
+        PlanningSession session = waitingSession();
+        // 用户点的是"小修改"，但页面日期已改：服务端按硬字段 diff 权威判为需求变化并拒绝，会话仍停在等待点。
+        mockMvcWithStore().perform(post("/api/plan/" + session.id() + "/resume")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"decision\":\"revise\",\"instruction\":\"第二天轻松一点\","
+                                + "\"origin\":\"上海\",\"destination\":\"杭州\",\"startDate\":\"2026-10-05\",\"days\":3}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.errorCode").value("RESTART_REQUIRED"))
+                .andExpect(jsonPath("$.message", containsString("出发日期")));
+        assertThat(session.state()).isEqualTo(PlanningSessionState.WAITING_USER);
+        assertThat(session.snapshot()).isNotNull();
+    }
+
+    @Test
+    void resumeRejectsRestartWhenHardFieldsUnchanged() throws Exception {
+        PlanningSession session = waitingSession();
+        // 硬字段没变却点"需求变了"：明确提示走小修改，而不是让用户无谓地新建行程。
+        mockMvcWithStore().perform(post("/api/plan/" + session.id() + "/resume")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"decision\":\"restart\",\"instruction\":\"\","
+                                + "\"origin\":\"上海\",\"destination\":\"杭州\",\"startDate\":\"2026-10-01\",\"days\":3}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.errorCode").value("NO_REQUIREMENT_CHANGE"))
+                .andExpect(jsonPath("$.suggestion", containsString("小修改")));
+        assertThat(session.state()).isEqualTo(PlanningSessionState.WAITING_USER);
+    }
+
+    @Test
+    void resumeAcceptsReviseWhenHardFieldsUnchanged() throws Exception {
+        PlanningSession session = waitingSession();
+        when(planningEngine.resume(any(), any())).thenReturn(new TravelPlanningEngine.GraphRunOutcome(
+                new PlanResponse(TestTripPlans.complete(3), "qwen-test", 10, PlanStatus.COMPLETED,
+                        "基础契约通过", 2, List.of(), List.of()), null));
+
+        mockMvcWithStore().perform(post("/api/plan/" + session.id() + "/resume")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"decision\":\"revise\",\"instruction\":\"第二天轻松一点\","
+                                + "\"origin\":\"上海\",\"destination\":\"杭州\",\"startDate\":\"2026-10-01\",\"days\":3}"))
+                .andExpect(status().isAccepted())
+                .andExpect(jsonPath("$.decision").value("REVISE"));
+        assertThat(session.state()).isEqualTo(PlanningSessionState.CLOSED);
+    }
+
+    @TempDir
+    Path temporaryDirectory;
+    private PlanningSessionStore resumeStore;
+
+    /** 造一个停在等待点、带服务端快照的会话：与生产 awaitUser 落点一致（不落 versions）。 */
+    private PlanningSession waitingSession() {
+        ObjectMapper mapper = new ObjectMapper().findAndRegisterModules();
+        resumeStore = new PlanningSessionStore(mapper,
+                new SessionProperties(20, Duration.ofMinutes(30), temporaryDirectory), Clock.systemUTC());
+        resumeStore.restore();
+        PlanRequest request = new PlanRequest("上海", "杭州", LocalDate.of(2026, 10, 1), 3,
+                3000, 700, "轻松", List.of("西湖"), 2);
+        PlanningSession session = resumeStore.create(request);
+        resumeStore.start(session, false);
+        TripPlan plan = TestTripPlans.complete(3);
+        PlanningRoundSnapshot round = new PlanningRoundSnapshot(1, request, plan, "test", 10,
+                List.of(), List.of(), List.of(), List.of(), 100, "");
+        resumeStore.awaitUser(session, new PlanResponse(plan, "test", 10, PlanStatus.AWAITING_USER,
+                        "方案已通过验收，等待用户决定", 1, List.of(), List.of(round),
+                        PlanningTerminalState.AWAITING_USER, null),
+                GraphExecutionSnapshot.at("awaitUser", GraphState.initial(request, PlanningSeed.empty(), false)));
+        return session;
+    }
+
+    private MockMvc mockMvcWithStore() {
+        return MockMvcBuilders.standaloneSetup(new PlanController(planningEngine, resumeStore,
+                        new SsePlanningEventSink(resumeStore), new PlanningSessionContext(), null,
+                        Runnable::run, null, null, null))
+                .setControllerAdvice(new ApiExceptionHandler())
+                .build();
     }
 }

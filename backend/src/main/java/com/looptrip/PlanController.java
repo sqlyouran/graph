@@ -1,5 +1,6 @@
 package com.looptrip;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.BlockingQueue;
@@ -171,6 +172,97 @@ public class PlanController {
         return Map.of("sessionId", id, "currentVersion", version, "response", response);
     }
 
+    /**
+     * awaitUser 断点恢复：满意→END，小修改→generate 复用事实。需求变化（出发地/日期/目的地/天数改变）
+     * 不复用旧事实，恢复接口明确拒绝，页面按 RevisionPolicy 以新请求从 START → preflight 重跑。
+     * 全程只回等待状态与可展示方案，快照/节点游标/内部状态一律不出服务端。
+     */
+    @PostMapping("/{id}/resume")
+    public ResponseEntity<Map<String, Object>> resume(@PathVariable String id, @RequestBody ResumeRequest body) {
+        PlanningSession session = requireSession(id);
+        if (session.state() != PlanningSessionState.WAITING_USER) {
+            throw new SessionOperationException(HttpStatus.CONFLICT, "SESSION_NOT_WAITING",
+                    "当前会话不在等待用户决定的状态，不能提交决定", "只有停在等待点的方案才能恢复");
+        }
+        GraphExecutionSnapshot snapshot = session.snapshot();
+        if (snapshot == null) {
+            throw new SessionOperationException(HttpStatus.CONFLICT, "NO_SNAPSHOT",
+                    "服务端没有可恢复的快照", "请重新发起规划");
+        }
+        UserIntent intent = toUserIntent(body);
+        List<String> hardChanges = hardFieldChanges(snapshot.state().request(), body);
+        if (intent.kind() == UserIntent.Kind.RESTART) {
+            if (hardChanges.isEmpty()) {
+                throw new SessionOperationException(HttpStatus.BAD_REQUEST, "NO_REQUIREMENT_CHANGE",
+                        "未检测到出发地、日期、目的地或天数变化",
+                        "需求没变请用“小修改”继续续修；确要重跑请直接新建行程");
+            }
+            throw new SessionOperationException(HttpStatus.BAD_REQUEST, "RESTART_REQUIRED",
+                    "出发地、日期、目的地或天数变化不能复用旧事实，无法从断点恢复",
+                    "请把它当作新需求重新发起规划（从 START → preflight 重跑）");
+        }
+        if (!hardChanges.isEmpty()) {
+            throw new SessionOperationException(HttpStatus.BAD_REQUEST, "RESTART_REQUIRED",
+                    "检测到" + String.join("、", hardChanges) + "变化，不能复用旧事实，无法从断点恢复",
+                    "请把它当作新需求重新发起规划（从 START → preflight 重跑）");
+        }
+        sessions.beginResume(session, intent);
+        int eventOffset = session.events().size();
+        resumeAsync(session, snapshot, intent);
+        return ResponseEntity.accepted().body(Map.of("sessionId", id, "state", session.state(),
+                "decision", intent.kind().name(), "eventOffset", eventOffset,
+                "message", intent.isRevise() ? "小修改已开始，复用已有事实续修" : "已确认满意，正在收尾"));
+    }
+
+    /** 服务端权威判道：比较页面当前硬字段与快照请求，返回变化的字段名；按钮只是快捷方式，不作为分类依据。 */
+    private List<String> hardFieldChanges(PlanRequest request, ResumeRequest body) {
+        List<String> changed = new ArrayList<>();
+        if (body.origin() != null && !body.origin().isBlank() && !body.origin().equals(request.origin())) {
+            changed.add("出发地");
+        }
+        if (body.destination() != null && !body.destination().isBlank() && !body.destination().equals(request.destination())) {
+            changed.add("目的地");
+        }
+        if (body.startDate() != null && !body.startDate().isBlank() && !body.startDate().equals(request.startDate().toString())) {
+            changed.add("出发日期");
+        }
+        if (body.days() != null && body.days() != request.days()) {
+            changed.add("天数");
+        }
+        return changed;
+    }
+
+    private void resumeAsync(PlanningSession session, GraphExecutionSnapshot snapshot, UserIntent intent) {
+        executor.execute(() -> {
+            try {
+                TravelPlanningEngine.GraphRunOutcome outcome = sessionContext.bind(session,
+                        () -> sse.forSession(session, () -> planningEngine.resume(snapshot, intent)));
+                finishOutcome(session, outcome, Map.of());
+            } catch (RuntimeException exception) {
+                PlanningStopReport report = new PlanningStopReport("TECHNICAL_FAILURE", "恢复规划失败",
+                        exception.getMessage() == null ? "任务执行失败" : exception.getMessage(), "请稍后重试");
+                PlanResponse failed = new PlanResponse(null, null, 0, PlanStatus.MAX_ROUNDS, report.reason(), 0,
+                        List.of(report.reason()), List.of(), PlanningTerminalState.GUARDED, report);
+                sessions.complete(session, failed, Map.of());
+                sessions.publish(session, new PlanningSessionStore.PublicEvent(0,
+                        PlanningEventType.GUARD_TRIGGERED, report.reason(), Map.of()));
+            }
+        });
+    }
+
+    /** 把前端决定映射为图恢复层的 UserIntent；非满意、非需求变化的一律按小修改续修处理。 */
+    private UserIntent toUserIntent(ResumeRequest body) {
+        String raw = body == null || body.decision() == null ? "" : body.decision().trim();
+        String decision = raw.toLowerCase();
+        String instruction = body == null || body.instruction() == null ? "" : body.instruction().trim();
+        return switch (decision) {
+            case "accept", "accepted", "ok", "满意" -> UserIntent.accept();
+            case "restart", "需求变化", "重开" ->
+                    UserIntent.restart(instruction.isEmpty() ? "需求变化" : instruction);
+            default -> UserIntent.revise(instruction);
+        };
+    }
+
     @PostMapping("/{id}/chat")
     public PlanningChatResponse chat(@PathVariable String id, @RequestBody PlanningChatRequest request) {
         PlanningSession session = requireSession(id);
@@ -226,7 +318,9 @@ public class PlanController {
                     if (event == null) event = new PlanningSessionStore.PublicEvent(
                             0, PlanningEventType.HEARTBEAT, "", Map.of());
                     output.send(SseEmitter.event().data(event));
-                    if (session.state() == PlanningSessionState.CLOSED && queue.isEmpty()) break;
+                    // 收尾或停在等待点都算这一段流结束：排空队列后关闭，前端据此展示方案或等待决定的入口。
+                    if ((session.state() == PlanningSessionState.CLOSED
+                            || session.state() == PlanningSessionState.WAITING_USER) && queue.isEmpty()) break;
                 }
             } catch (Exception ignored) {
             } finally {
@@ -249,6 +343,11 @@ public class PlanController {
         snapshot.put("response", session.response() == null ? Map.of() : session.response());
         snapshot.put("versions", session.versions());
         snapshot.put("currentVersion", session.currentVersion());
+        snapshot.put("awaitingDecision", session.state() == PlanningSessionState.WAITING_USER);
+        snapshot.put("userRevisionCount", session.userRevisionCount());
+        // 等待态判道基线：等待点不落 versions，页面拿这份当前请求 diff 硬字段，先行切换"需求变了"提示；
+        // 权威判定仍在 resume 的 hardFieldChanges，这里只读暴露、不参与决策。
+        snapshot.put("currentRequest", session.request());
         return snapshot;
     }
 
@@ -256,13 +355,9 @@ public class PlanController {
             Map<String, Object> requestDiff) {
         executor.execute(() -> {
             try {
-                PlanResponse response = sessionContext.bind(session,
-                        () -> sse.forSession(session, () -> planningEngine.plan(request, seed)));
-                if (response.terminalState() == PlanningTerminalState.CANCELLED) {
-                    sessions.publish(session, new PlanningSessionStore.PublicEvent(0, PlanningEventType.CANCELLED,
-                            "当前轮已收尾，规划已取消", Map.of("hasBestPlan", response.plan() != null)));
-                }
-                sessions.complete(session, response, requestDiff);
+                TravelPlanningEngine.GraphRunOutcome outcome = sessionContext.bind(session,
+                        () -> sse.forSession(session, () -> planningEngine.planWithSnapshot(request, seed)));
+                finishOutcome(session, outcome, requestDiff);
             } catch (RuntimeException exception) {
                 PlanningStopReport report = new PlanningStopReport("TECHNICAL_FAILURE", "规划服务暂时不可用",
                         exception.getMessage() == null ? "任务执行失败" : exception.getMessage(), "请稍后重试");
@@ -274,6 +369,21 @@ public class PlanController {
                 sessions.persist(session);
             }
         });
+    }
+
+    /** 图执行产出收口：停在 awaitUser 就进等待态存快照，否则按终态收尾落版本。取消事件两条路径都要广播。 */
+    private void finishOutcome(PlanningSession session, TravelPlanningEngine.GraphRunOutcome outcome,
+            Map<String, Object> requestDiff) {
+        PlanResponse response = outcome.response();
+        if (response.terminalState() == PlanningTerminalState.CANCELLED) {
+            sessions.publish(session, new PlanningSessionStore.PublicEvent(0, PlanningEventType.CANCELLED,
+                    "当前轮已收尾，规划已取消", Map.of("hasBestPlan", response.plan() != null)));
+        }
+        if (outcome.snapshot() != null) {
+            sessions.awaitUser(session, response, outcome.snapshot());
+        } else {
+            sessions.complete(session, response, requestDiff);
+        }
     }
 
     private PlanningSession requireSession(String id) {

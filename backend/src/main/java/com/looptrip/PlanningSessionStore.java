@@ -28,7 +28,8 @@ public class PlanningSessionStore {
 
     private record StoredSession(String id, String userId, PlanningSessionState state, PlanningTerminalState terminalState,
             PlanRequest request, PlanResponse response, int currentVersion, Instant updatedAt,
-            List<PublicEvent> events, List<PlanningVersion> versions, boolean cancellationRequested) {}
+            List<PublicEvent> events, List<PlanningVersion> versions, boolean cancellationRequested,
+            GraphExecutionSnapshot snapshot, int userRevisionCount) {}
 
     private final Map<String, PlanningSession> sessions = new ConcurrentHashMap<>();
     private final ObjectMapper objectMapper;
@@ -90,6 +91,32 @@ public class PlanningSessionStore {
         session.terminalState(response.terminalState());
         appendVersions(session, response, requestDiff);
         session.state(PlanningSessionState.CLOSED);
+        persist(session);
+    }
+
+    /**
+     * 停在 awaitUser：保存服务端快照、进入等待态。不 CLOSED、也不追加版本——方案通过机器验收但用户尚未接受，
+     * 只有恢复后走 END 才由 complete 收口并落版本。快照随会话一并持久化，进程重启后仍能恢复。
+     */
+    public synchronized void awaitUser(PlanningSession session, PlanResponse response, GraphExecutionSnapshot snapshot) {
+        session.response(response);
+        session.terminalState(response.terminalState());
+        session.snapshot(snapshot);
+        session.state(PlanningSessionState.WAITING_USER);
+        persist(session);
+    }
+
+    /**
+     * 恢复起跑：先清掉旧快照（本次恢复要么收口、要么停在新快照），按决定切换运行态；
+     * 小修改计入用户外环修订次数，与机器内环返工轮次分开记录。
+     */
+    public synchronized void beginResume(PlanningSession session, UserIntent intent) {
+        session.snapshot(null);
+        boolean revise = intent != null && intent.isRevise();
+        if (revise) {
+            session.userRevisionCount(session.userRevisionCount() + 1);
+        }
+        session.state(revise ? PlanningSessionState.REVISING : PlanningSessionState.RUNNING);
         persist(session);
     }
 
@@ -160,7 +187,8 @@ public class PlanningSessionStore {
             Path temporary = Files.createTempFile(properties.storagePath(), session.id(), ".tmp");
             StoredSession stored = new StoredSession(session.id(), session.userId(), session.state(), session.terminalState(),
                     session.request(), session.response(), session.currentVersion(), session.updatedAt(),
-                    List.copyOf(session.events()), session.versions(), session.cancellationRequested());
+                    List.copyOf(session.events()), session.versions(), session.cancellationRequested(),
+                    session.snapshot(), session.userRevisionCount());
             objectMapper.writeValue(temporary.toFile(), stored);
             try {
                 Files.move(temporary, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
@@ -198,9 +226,19 @@ public class PlanningSessionStore {
             session.response(stored.response());
             session.terminalState(stored.terminalState());
             session.currentVersion(normalizeCurrentVersion(stored.versions(), stored.currentVersion(), normalized));
+            session.userRevisionCount(stored.userRevisionCount());
+            session.snapshot(stored.snapshot());
             session.updatedAt(stored.updatedAt() == null ? clock.instant() : stored.updatedAt());
             if (stored.cancellationRequested()) session.cancellationFlag().set(true);
             if (stored.state() == PlanningSessionState.RUNNING || stored.state() == PlanningSessionState.REVISING) {
+                // 崩在运行途中：没有可恢复的断点，按护栏收尾。
+                session.state(PlanningSessionState.CLOSED);
+                session.terminalState(PlanningTerminalState.GUARDED);
+            } else if (stored.state() == PlanningSessionState.WAITING_USER && stored.snapshot() != null) {
+                // 等待态跨进程保留：带上快照才能从 awaitUser 断点原样恢复。
+                session.state(PlanningSessionState.WAITING_USER);
+            } else if (stored.state() == PlanningSessionState.WAITING_USER) {
+                // 旧文件停在等待态却没有快照：无从恢复，退化为已收尾，用户按首次请求重来。
                 session.state(PlanningSessionState.CLOSED);
                 session.terminalState(PlanningTerminalState.GUARDED);
             } else {
